@@ -79,17 +79,15 @@ async fn main() {
     }
     let mut world = World::new(grid);
 
-    let player = world.spawn(
-        EntityConfig {
-            facings: Facings::Eight,
-            layers: ACTOR,
-            solid_mask: WALL | ACTOR,
-            contact_mask: PICKUP,
-            contact_mode: ContactMode::Transitions,
-            ..Default::default()
-        },
-        ent::vec2(1.5, 1.5),
-    );
+    let player_config = EntityConfig {
+        facings: Facings::Eight,
+        layers: ACTOR,
+        solid_mask: WALL | ACTOR,
+        contact_mask: PICKUP,
+        contact_mode: ContactMode::Transitions,
+        ..Default::default()
+    };
+    let player = world.spawn(player_config, ent::vec2(1.5, 1.5));
     // Wanderers: the "AI" is just this example choosing input vectors.
     let wanderers: Vec<_> = [(3.5, 10.5), (10.5, 12.5), (16.5, 10.5)]
         .iter()
@@ -124,10 +122,11 @@ async fn main() {
         if let Some(n) = keys.iter().position(|&k| is_key_pressed(k)) {
             mode = n;
             let (_, motion, directions, response) = preset(n);
-            if let Some(config) = world.config_mut(player) {
+            if let Some(mut config) = world.get(player).map(|e| e.config().clone()) {
                 config.motion = motion;
                 config.shaping.directions = directions;
                 config.response = response;
+                world.set_config(player, config);
             }
         }
 

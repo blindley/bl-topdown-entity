@@ -72,11 +72,6 @@ impl World {
     }
 
     fn free_motion(&self, e: &mut Entity, input: Vec2, dt: f32) -> MotionResult {
-        // Forget cell-movement state left over from a change of model.
-        e.remaining = Vec2::ZERO;
-        e.done = Vec2::ZERO;
-        e.step_from = None;
-        e.shove = None;
         let mut look = None;
         match e.config.motion {
             Motion::Direct { max_speed } => e.velocity = input * max_speed,
@@ -321,7 +316,6 @@ impl World {
 
     fn lane_motion(&self, e: &mut Entity, input: Vec2, speed: f32, keep_going: bool, dt: f32) -> MotionResult {
         let mut result = MotionResult::default();
-        e.step_from = None;
         if !self.align(e) {
             e.velocity = Vec2::ZERO;
             return result;
@@ -400,11 +394,6 @@ impl World {
         instant: bool,
         dt: f32,
     ) -> MotionResult {
-        // Forget cell-movement state left over from a change of model.
-        e.remaining = Vec2::ZERO;
-        e.done = Vec2::ZERO;
-        e.step_from = None;
-        e.shove = None;
 
         // On a near diagonal, keep going the current way if it is still held.
         let diagonal = (input.x.abs() - input.y.abs()).abs() < 0.1 * input.length();

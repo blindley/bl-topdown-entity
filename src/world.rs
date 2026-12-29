@@ -301,9 +301,48 @@ impl World {
             .collect()
     }
 
-    /// Changes to the config take effect on the next step.
-    pub fn config_mut(&mut self, id: EntityId) -> Option<&mut EntityConfig> {
-        self.entities.get_mut(&id).map(|e| &mut e.config)
+    /// Replaces an entity's whole config, keeping its ID, position, input,
+    /// momentum and contact history.
+    ///
+    /// Changing to a different motion model ends any cell step or knockback in
+    /// progress (no `TileArrived` follows).
+    ///
+    /// Returns false and changes nothing if there is no such entity, or if the
+    /// new size or `solid_mask` would leave it stuck in a solid cell.
+    pub fn set_config(&mut self, id: EntityId, config: EntityConfig) -> bool {
+        let Some(e) = self.entities.get(&id) else { return false };
+        // Cells that block the new hitbox but not the old one would trap it.
+        let mut held = BTreeSet::new();
+        self.for_cells(e.pos, e.config.size * 0.5, |x, y, flags| {
+            if flags & e.config.solid_mask != 0 {
+                held.insert((x, y));
+            }
+        });
+        let mut trapped = false;
+        self.for_cells(e.pos, config.size * 0.5, |x, y, flags| {
+            trapped |= flags & config.solid_mask != 0 && !held.contains(&(x, y));
+        });
+        if trapped {
+            return false;
+        }
+
+        let Some(e) = self.entities.get_mut(&id) else { return false };
+        if std::mem::discriminant(&e.config.motion) != std::mem::discriminant(&config.motion) {
+            e.remaining = Vec2::ZERO;
+            e.done = Vec2::ZERO;
+            e.step_from = None;
+            e.shove = None;
+            e.lane_dir = Vec2::ZERO;
+            e.lane_want = Vec2::ZERO;
+            e.turn_timer = 0.0;
+            // Steering starts out the way the entity is looking.
+            e.heading = e.facing.angle();
+            if matches!(config.motion, Motion::Grid { .. } | Motion::Lane { .. }) {
+                e.impulse = Vec2::ZERO;
+            }
+        }
+        e.config = config;
+        true
     }
 
     /// Sets the stick position. It is held until set again.

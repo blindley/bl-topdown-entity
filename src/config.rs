@@ -1,5 +1,5 @@
-//! Everything that describes how an entity behaves. All of it can be changed
-//! at runtime through [`crate::World::config_mut`].
+//! Everything that describes how an entity behaves. It can be replaced at any
+//! time with [`crate::World::set_config`].
 
 use glam::{vec2, Vec2};
 use std::f32::consts::TAU;

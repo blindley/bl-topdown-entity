@@ -6,6 +6,7 @@ Each entity is driven by a 2D input vector; player and AI control stay in your c
 ```sh
 cargo run --example rects   # one entity per motion model
 cargo run --example grid    # everyone on four-way grid movement
+cargo run --release --example stress   # headless: how many entities fit in a frame
 ```
 
 WASD or arrows move. In `rects`, 1-6 pick the motion model and Space applies knockback.
@@ -19,7 +20,9 @@ Obstruction grid cells and seconds. +x is east, +y is south. Positions are hitbo
    (Zelda style: lines up with the nearest lane on a turn, and walls just stop it).
 3. **Response**: `Stop`, `Slide` (with corner assist), `Bounce`. To pass through, leave the layer out of `solid_mask`.
 
-All settings can be changed at runtime with `World::config_mut`.
+`World::set_config` replaces an entity's settings at any time. It refuses (returns false) a
+size or `solid_mask` that would trap the entity in a solid cell. A new motion model ends any
+step or knockback in progress.
 
 ## Queries
 `World::entity_ahead(id, mask, max_distance)` returns the nearest entity on `mask` directly
@@ -38,7 +41,7 @@ everything solid). Set it to your wall layers, or to 0 to let entities walk off 
 - `BlockedStarted` / `BlockedEnded`: input pushes into something and gets nowhere.
 - `TileLeft` / `TileArrived` (`Grid` only): a step starts or finishes. Both carry the
   `from` and `to` tiles. Holding a direction repeats the pair for every step. Knockback
-  steps count too. A step abandoned by `set_position` or a change of model never arrives.
+  steps count too. A step abandoned by `set_position` or `despawn` never arrives.
 - `CellChanged`: the hitbox center crossed into another cell (all motion models and
   knockback). `set_position` does not count.
 - `Bounced`
@@ -51,7 +54,7 @@ things in `solid_mask`, and contacts for things that are not solid.
 A `Grid` or `Lane` step only starts if everything it will sweep is free and not reserved by
 another step. Among cell movers, a started step therefore always finishes. Free-moving
 entities can still get in the way, as can host changes made mid-step (`spawn`,
-`set_position`, `Grid::set`, or a new size or layer mask).
+`set_position`, `set_config` or `Grid::set`).
 
 ## Limits
 - Entity collision checks are all-pairs, which suits hundreds of entities, not many thousands.
