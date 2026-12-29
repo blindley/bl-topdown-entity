@@ -1,0 +1,527 @@
+//! The world: entities, collision and events.
+
+use crate::config::*;
+use crate::grid::Grid;
+use crate::motion::TileStep;
+use glam::{vec2, Vec2};
+use std::collections::{BTreeMap, BTreeSet};
+
+const EPS: f32 = 1e-4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityId(u64);
+
+/// Something that can block or be touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Obstacle {
+    /// A grid cell (wrapped into range on looping axes).
+    Cell(i32, i32),
+    Entity(EntityId),
+}
+
+/// What happened during a [`World::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// `None` is idle; otherwise an index into the entity's `gaits`.
+    GaitChanged { id: EntityId, from: Option<usize>, to: Option<usize> },
+    FacingChanged { id: EntityId, from: Direction, to: Direction },
+    /// Input is pushing the entity into something and it is not getting anywhere.
+    BlockedStarted { id: EntityId, by: Obstacle },
+    BlockedEnded { id: EntityId },
+    /// A `Grid` entity has started a step. `from` is the tile it is leaving and
+    /// `to` the tile it is heading for.
+    TileLeft { id: EntityId, from: (i32, i32), to: (i32, i32) },
+    /// A `Grid` entity has finished a step. `from` is the tile it left and `to`
+    /// the tile it is now on. If something got in the way and sent it back,
+    /// `from` and `to` are equal.
+    TileArrived { id: EntityId, from: (i32, i32), to: (i32, i32) },
+    /// A bouncing entity hit something.
+    Bounced { id: EntityId, by: Obstacle },
+    ContactStarted { id: EntityId, other: Obstacle },
+    ContactStayed { id: EntityId, other: Obstacle },
+    ContactEnded { id: EntityId, other: Obstacle },
+}
+
+/// A forced move of a `Grid` or `Lane` entity by whole cells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shove {
+    pub(crate) dir: Vec2,
+    pub(crate) cells: u32,
+    pub(crate) speed: f32,
+}
+
+/// An entity's state. Read it with [`World::get`].
+#[derive(Clone, Debug)]
+pub struct Entity {
+    pub(crate) config: EntityConfig,
+    pub(crate) pos: Vec2,
+    pub(crate) input: Vec2,
+    /// Velocity of the motion model; impulses are separate.
+    pub(crate) velocity: Vec2,
+    pub(crate) impulse: Vec2,
+    pub(crate) lockout: f32,
+    /// Heading in radians, used by `Steer`.
+    pub(crate) heading: f32,
+    pub(crate) facing: Direction,
+    gait: Option<usize>,
+    blocked: bool,
+    /// What is left of the current cell step, and what is already covered.
+    pub(crate) remaining: Vec2,
+    pub(crate) done: Vec2,
+    /// The tile the current `Grid` step started on.
+    pub(crate) step_from: Option<(i32, i32)>,
+    pub(crate) lane_dir: Vec2,
+    pub(crate) lane_want: Vec2,
+    pub(crate) turn_timer: f32,
+    pub(crate) shove: Option<Shove>,
+    touched: BTreeSet<Obstacle>,
+}
+
+impl Entity {
+    pub fn config(&self) -> &EntityConfig {
+        &self.config
+    }
+    pub fn position(&self) -> Vec2 {
+        self.pos
+    }
+    /// The raw input last given to [`World::set_input`].
+    pub fn input(&self) -> Vec2 {
+        self.input
+    }
+    pub fn velocity(&self) -> Vec2 {
+        self.velocity
+    }
+    pub fn facing(&self) -> Direction {
+        self.facing
+    }
+    pub fn gait(&self) -> Option<&Gait> {
+        self.gait.and_then(|i| self.config.gaits.get(i))
+    }
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+}
+
+/// The result of one collision-checked move.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Moved {
+    pub(crate) delta: Vec2,
+    pub(crate) hit_x: Option<Obstacle>,
+    pub(crate) hit_y: Option<Obstacle>,
+}
+
+impl Moved {
+    pub(crate) fn hit(&self) -> Option<Obstacle> {
+        self.hit_x.or(self.hit_y)
+    }
+}
+
+/// The grid and all entities in it.
+pub struct World {
+    pub grid: Grid,
+    pub(crate) entities: BTreeMap<EntityId, Entity>,
+    contacts: BTreeSet<(EntityId, Obstacle)>,
+    next_id: u64,
+}
+
+impl World {
+    pub fn new(grid: Grid) -> Self {
+        World { grid, entities: BTreeMap::new(), contacts: BTreeSet::new(), next_id: 0 }
+    }
+
+    /// Adds an entity facing south. It is placed even if `position` is obstructed.
+    pub fn spawn(&mut self, config: EntityConfig, position: Vec2) -> EntityId {
+        self.next_id += 1;
+        let id = EntityId(self.next_id);
+        let count = config.facings.count();
+        let entity = Entity {
+            facing: Direction { sector: count / 4, count },
+            heading: std::f32::consts::FRAC_PI_2,
+            pos: self.wrap(position),
+            config,
+            input: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            impulse: Vec2::ZERO,
+            lockout: 0.0,
+            gait: None,
+            blocked: false,
+            remaining: Vec2::ZERO,
+            done: Vec2::ZERO,
+            step_from: None,
+            lane_dir: Vec2::ZERO,
+            lane_want: Vec2::ZERO,
+            turn_timer: 0.0,
+            shove: None,
+            touched: BTreeSet::new(),
+        };
+        self.entities.insert(id, entity);
+        id
+    }
+
+    pub fn despawn(&mut self, id: EntityId) -> bool {
+        self.entities.remove(&id).is_some()
+    }
+
+    pub fn get(&self, id: EntityId) -> Option<&Entity> {
+        self.entities.get(&id)
+    }
+
+    pub fn entities(&self) -> impl Iterator<Item = (EntityId, &Entity)> {
+        self.entities.iter().map(|(id, e)| (*id, e))
+    }
+
+    /// Changes to the config take effect on the next step.
+    pub fn config_mut(&mut self, id: EntityId) -> Option<&mut EntityConfig> {
+        self.entities.get_mut(&id).map(|e| &mut e.config)
+    }
+
+    /// Sets the stick position. It is held until set again.
+    pub fn set_input(&mut self, id: EntityId, input: Vec2) {
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.input = if input.is_finite() { input } else { Vec2::ZERO };
+        }
+    }
+
+    /// Teleports, cancelling any cell step or shove in progress.
+    pub fn set_position(&mut self, id: EntityId, position: Vec2) {
+        let position = self.wrap(position);
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.pos = position;
+            e.remaining = Vec2::ZERO;
+            e.done = Vec2::ZERO;
+            e.step_from = None;
+            e.shove = None;
+        }
+    }
+
+    /// Sets momentum, for example to launch something with `Inertial` motion.
+    pub fn set_velocity(&mut self, id: EntityId, velocity: Vec2) {
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.velocity = velocity;
+        }
+    }
+
+    /// Knockback, dash or recoil. Input is ignored for `lockout` seconds.
+    ///
+    /// Free-moving entities get `velocity` added on top of their motion, fading
+    /// at `impulse_drag`. `Grid` and `Lane` entities instead move a whole
+    /// number of cells in the nearest cardinal direction.
+    pub fn apply_impulse(&mut self, id: EntityId, velocity: Vec2, lockout: f32) {
+        let Some(e) = self.entities.get_mut(&id) else { return };
+        e.lockout = e.lockout.max(lockout);
+        let speed = velocity.length();
+        if speed <= EPS {
+            return;
+        }
+        if matches!(e.config.motion, Motion::Grid { .. } | Motion::Lane { .. }) {
+            let dir = if velocity.x.abs() >= velocity.y.abs() {
+                vec2(sign(velocity.x), 0.0)
+            } else {
+                vec2(0.0, sign(velocity.y))
+            };
+            let distance = speed * speed / (2.0 * e.config.impulse_drag.max(EPS));
+            let cells = distance.round().max(1.0) as u32;
+            e.shove = Some(Shove { dir, cells, speed });
+        } else {
+            e.impulse += velocity;
+        }
+    }
+
+    /// Advances the simulation. Entities move one after another in spawn order.
+    pub fn step(&mut self, dt: f32) -> Vec<Event> {
+        let mut events = Vec::new();
+        if !(dt > 0.0 && dt.is_finite()) {
+            return events;
+        }
+        let ids: Vec<EntityId> = self.entities.keys().copied().collect();
+        for id in ids {
+            // Taken out so it can be changed while the others are read.
+            let Some(mut e) = self.entities.remove(&id) else { continue };
+            self.step_entity(id, &mut e, dt, &mut events);
+            self.entities.insert(id, e);
+        }
+        self.update_contacts(&mut events);
+        events
+    }
+
+    fn step_entity(&self, id: EntityId, e: &mut Entity, dt: f32, events: &mut Vec<Event>) {
+        let result = self.run_motion(e, dt);
+        if let Some(by) = self.run_impulse(e, dt) {
+            events.push(Event::Bounced { id, by });
+        }
+
+        if let (Response::Bounce { .. }, Some(by)) = (e.config.response, result.hit) {
+            events.push(Event::Bounced { id, by });
+        }
+
+        // Blocked: there was intent, something was hit, and little came of it.
+        let stuck = result.intended.length_squared() > EPS * EPS
+            && result.moved.length() < result.intended.length() * 0.1;
+        match (stuck, result.hit) {
+            (true, Some(by)) if !e.blocked => {
+                e.blocked = true;
+                events.push(Event::BlockedStarted { id, by });
+            }
+            (false, _) if e.blocked => {
+                e.blocked = false;
+                events.push(Event::BlockedEnded { id });
+            }
+            _ => {}
+        }
+
+        // Facing follows actual movement, or intent when there is none.
+        let look = if let Some(v) = result.look {
+            v
+        } else if result.moved.length() > EPS {
+            result.moved
+        } else {
+            result.intended
+        };
+        let count = e.config.facings.count();
+        if look.length_squared() > EPS * EPS || count != e.facing.count {
+            let look = if look.length_squared() > EPS * EPS { look } else { e.facing.vector() };
+            let to = e.facing.toward(look, count);
+            if to != e.facing {
+                events.push(Event::FacingChanged { id, from: e.facing, to });
+                e.facing = to;
+            }
+        }
+
+        // Gait follows the speed of the motion model only, not of impulses.
+        let speed = result.speed.unwrap_or_else(|| result.moved.length() / dt);
+        let mut gait = None;
+        for (i, g) in e.config.gaits.iter().enumerate() {
+            // Leaving a band takes a slightly lower speed than entering it.
+            let threshold = if e.gait >= Some(i) { g.min_speed * 0.9 } else { g.min_speed };
+            if speed >= threshold && speed > EPS {
+                gait = Some(i);
+            }
+        }
+        if gait != e.gait {
+            events.push(Event::GaitChanged { id, from: e.gait, to: gait });
+            e.gait = gait;
+        }
+
+        for step in result.tiles {
+            events.push(match step {
+                TileStep::Left(from, to) => Event::TileLeft { id, from, to },
+                TileStep::Arrived(from, to) => Event::TileArrived { id, from, to },
+            });
+        }
+    }
+
+    fn update_contacts(&mut self, events: &mut Vec<Event>) {
+        let mut now = BTreeSet::new();
+        for (&id, e) in &self.entities {
+            let mask = e.config.contact_mask;
+            if mask == 0 {
+                continue;
+            }
+            let half = e.config.size * 0.5;
+            self.for_cells(e.pos, half, |x, y, flags| {
+                if flags & mask != 0 {
+                    now.insert((id, self.cell(x, y)));
+                }
+            });
+            for (&other_id, other) in &self.entities {
+                if other_id != id
+                    && other.config.layers & mask != 0
+                    && self.overlaps(e.pos, half, other.pos, other.config.size * 0.5)
+                {
+                    now.insert((id, Obstacle::Entity(other_id)));
+                }
+            }
+        }
+
+        for &(id, other) in &now {
+            let Some(e) = self.entities.get_mut(&id) else { continue };
+            let new = !self.contacts.contains(&(id, other));
+            match e.config.contact_mode {
+                ContactMode::Once => {
+                    if e.touched.insert(other) {
+                        events.push(Event::ContactStarted { id, other });
+                    }
+                }
+                _ if new => events.push(Event::ContactStarted { id, other }),
+                ContactMode::EveryTick => events.push(Event::ContactStayed { id, other }),
+                ContactMode::Transitions => {}
+            }
+        }
+        for &(id, other) in self.contacts.difference(&now) {
+            if let Some(e) = self.entities.get(&id) {
+                if e.config.contact_mode != ContactMode::Once {
+                    events.push(Event::ContactEnded { id, other });
+                }
+            }
+        }
+        self.contacts = now;
+    }
+
+    fn cell(&self, x: i32, y: i32) -> Obstacle {
+        let x = if self.grid.loop_x { x.rem_euclid(self.grid.width()) } else { x };
+        let y = if self.grid.loop_y { y.rem_euclid(self.grid.height()) } else { y };
+        Obstacle::Cell(x, y)
+    }
+
+    fn for_cells(&self, pos: Vec2, half: Vec2, mut f: impl FnMut(i32, i32, u32)) {
+        let min = pos - half + Vec2::splat(EPS);
+        let max = pos + half - Vec2::splat(EPS);
+        for y in min.y.floor() as i32..=max.y.floor() as i32 {
+            for x in min.x.floor() as i32..=max.x.floor() as i32 {
+                f(x, y, self.grid.get(x, y));
+            }
+        }
+    }
+
+    /// The tile of a box of this size centered at `pos`: the cell holding its
+    /// top left corner.
+    pub(crate) fn tile(&self, pos: Vec2, size: Vec2) -> (i32, i32) {
+        let corner = self.wrap(pos) - size * 0.5 + Vec2::splat(1e-2);
+        let (mut x, mut y) = (corner.x.floor() as i32, corner.y.floor() as i32);
+        if self.grid.loop_x {
+            x = x.rem_euclid(self.grid.width());
+        }
+        if self.grid.loop_y {
+            y = y.rem_euclid(self.grid.height());
+        }
+        (x, y)
+    }
+
+    pub(crate) fn wrap(&self, mut p: Vec2) -> Vec2 {
+        if self.grid.loop_x {
+            p.x = p.x.rem_euclid(self.grid.width() as f32);
+        }
+        if self.grid.loop_y {
+            p.y = p.y.rem_euclid(self.grid.height() as f32);
+        }
+        p
+    }
+
+    /// `b - a`, taking the short way round on looping axes.
+    fn offset(&self, a: Vec2, b: Vec2) -> Vec2 {
+        let mut d = b - a;
+        let (w, h) = (self.grid.width() as f32, self.grid.height() as f32);
+        if self.grid.loop_x {
+            d.x -= (d.x / w).round() * w;
+        }
+        if self.grid.loop_y {
+            d.y -= (d.y / h).round() * h;
+        }
+        d
+    }
+
+    fn overlaps(&self, a: Vec2, half_a: Vec2, b: Vec2, half_b: Vec2) -> bool {
+        let d = self.offset(a, b).abs();
+        let reach = half_a + half_b - Vec2::splat(EPS);
+        d.x < reach.x && d.y < reach.y
+    }
+
+    /// Everything solid to `e` that a box at `pos` would overlap, as
+    /// (obstacle, center, half size). Entities that `e` already overlaps are
+    /// ignored so that the two can separate.
+    fn blockers(&self, e: &Entity, pos: Vec2) -> Vec<(Obstacle, Vec2, Vec2)> {
+        let mask = e.config.solid_mask;
+        let half = e.config.size * 0.5;
+        let mut found = Vec::new();
+        if mask == 0 {
+            return found;
+        }
+        self.for_cells(pos, half, |x, y, flags| {
+            if flags & mask != 0 {
+                let center = vec2(x as f32 + 0.5, y as f32 + 0.5);
+                found.push((self.cell(x, y), center, Vec2::splat(0.5)));
+            }
+        });
+        for (&id, other) in &self.entities {
+            let other_half = other.config.size * 0.5;
+            if other.config.layers & mask != 0
+                && self.overlaps(pos, half, other.pos, other_half)
+                && !self.overlaps(e.pos, half, other.pos, other_half)
+            {
+                found.push((Obstacle::Entity(id), other.pos, other_half));
+            }
+        }
+        found
+    }
+
+    pub(crate) fn free(&self, e: &Entity, pos: Vec2) -> bool {
+        self.blockers(e, pos).is_empty()
+    }
+
+    /// Can a `Grid` or `Lane` entity start the step `step`? A step that is
+    /// allowed here cannot be interrupted by other cell movers.
+    pub(crate) fn can_step(&self, e: &Entity, step: Vec2) -> bool {
+        let sides_free = step.x == 0.0
+            || step.y == 0.0
+            || (self.free(e, e.pos + vec2(step.x, 0.0)) && self.free(e, e.pos + vec2(0.0, step.y)));
+        sides_free && self.free(e, e.pos + step) && self.claimant(e, step).is_none()
+    }
+
+    /// The entity whose step in progress needs space that `step` would use.
+    ///
+    /// A step reserves the whole rectangle it has yet to sweep, which for a
+    /// diagonal includes both corner tiles.
+    pub(crate) fn claimant(&self, e: &Entity, step: Vec2) -> Option<EntityId> {
+        let half = e.config.size * 0.5;
+        let (center, reach) = (e.pos + step * 0.5, half + step.abs() * 0.5);
+        self.entities.iter().find_map(|(&id, o)| {
+            let other_half = o.config.size * 0.5;
+            // Either one finding the other solid is enough to interrupt a step.
+            let solid = o.config.layers & e.config.solid_mask != 0
+                || e.config.layers & o.config.solid_mask != 0;
+            let conflict = solid
+                && o.remaining != Vec2::ZERO
+                && !self.overlaps(e.pos, half, o.pos, other_half)
+                && self.overlaps(
+                    center,
+                    reach,
+                    o.pos + o.remaining * 0.5,
+                    other_half + o.remaining.abs() * 0.5,
+                );
+            conflict.then_some(id)
+        })
+    }
+
+    /// Moves `e` along one axis (0 is x) until done or blocked.
+    fn move_axis(&self, e: &mut Entity, axis: usize, amount: f32) -> (f32, Option<Obstacle>) {
+        if amount == 0.0 {
+            return (0.0, None);
+        }
+        let half = e.config.size * 0.5;
+        // Small substeps so that fast entities do not tunnel.
+        let limit = (e.config.size.min_element() * 0.5).clamp(0.05, 0.45);
+        let count = (amount.abs() / limit).ceil().max(1.0);
+        let piece = amount / count;
+        let mut total = 0.0;
+        for _ in 0..count as u32 {
+            let mut target = e.pos;
+            target[axis] += piece;
+            let mut advance = piece;
+            let mut hit = None;
+            for (obstacle, center, other_half) in self.blockers(e, target) {
+                // Distance to the point of touching this obstacle.
+                let to = self.offset(e.pos, center)[axis];
+                let gap = to - piece.signum() * (half[axis] + other_half[axis]);
+                let allowed = if piece > 0.0 { gap.clamp(0.0, piece) } else { gap.clamp(piece, 0.0) };
+                if hit.is_none() || allowed.abs() < advance.abs() {
+                    advance = allowed;
+                    hit = Some(obstacle);
+                }
+            }
+            e.pos[axis] += advance;
+            e.pos = self.wrap(e.pos);
+            total += advance;
+            if hit.is_some() {
+                return (total, hit);
+            }
+        }
+        (total, None)
+    }
+
+    /// Collision-checked movement. An axis that is blocked does not stop the other.
+    pub(crate) fn move_by(&self, e: &mut Entity, delta: Vec2) -> Moved {
+        let (x, hit_x) = self.move_axis(e, 0, delta.x);
+        let (y, hit_y) = self.move_axis(e, 1, delta.y);
+        Moved { delta: vec2(x, y), hit_x, hit_y }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "bl-topdown-entity"
+version = "0.1.0"
+edition = "2021"
+description = "Input-driven top-down entity movement and collision, independent of graphics"
+
+[dependencies]
+glam = "0.30"
+
+[dev-dependencies]
+macroquad = "0.4"
