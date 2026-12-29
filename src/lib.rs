@@ -25,4 +25,4 @@ mod world;
 pub use config::*;
 pub use glam::{vec2, Vec2};
 pub use grid::Grid;
-pub use world::{Entity, EntityId, Event, Obstacle, World};
+pub use world::{Entity, EntityId, Event, Obstacle, Rect, World};

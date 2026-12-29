@@ -1,8 +1,7 @@
 //! The obstruction grid.
 
 /// A grid of per-cell layer flags, optionally looping on either axis.
-/// Outside a non-looping edge every layer bit is set, so anything with a
-/// non-zero `solid_mask` is stopped there.
+/// Cells beyond a non-looping edge read as [`Grid::out_of_bounds`].
 #[derive(Clone, Debug)]
 pub struct Grid {
     width: i32,
@@ -10,6 +9,10 @@ pub struct Grid {
     cells: Vec<u32>,
     pub loop_x: bool,
     pub loop_y: bool,
+    /// The flags of every cell beyond a non-looping edge. They act like any
+    /// other cell's, for both collision and contacts. The default, `u32::MAX`,
+    /// stops anything with a non-zero `solid_mask`; 0 lets entities leave.
+    pub out_of_bounds: u32,
 }
 
 impl Grid {
@@ -22,6 +25,7 @@ impl Grid {
             cells: vec![0; width as usize * height as usize],
             loop_x: false,
             loop_y: false,
+            out_of_bounds: u32::MAX,
         }
     }
 
@@ -45,7 +49,7 @@ impl Grid {
     }
 
     pub fn get(&self, x: i32, y: i32) -> u32 {
-        self.index(x, y).map_or(u32::MAX, |i| self.cells[i])
+        self.index(x, y).map_or(self.out_of_bounds, |i| self.cells[i])
     }
 
     /// Does nothing outside a non-looping edge.

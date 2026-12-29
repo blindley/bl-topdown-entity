@@ -21,6 +21,17 @@ Obstruction grid cells and seconds. +x is east, +y is south. Positions are hitbo
 
 All settings can be changed at runtime with `World::config_mut`.
 
+## Queries
+`World::entity_ahead(id, mask, max_distance)` returns the nearest entity on `mask` directly
+in front of `id`, for talking, attacking and the like. Walls do not block it.
+
+`World::entities_in_rect(rect, mask)` returns every entity on `mask` whose hitbox overlaps
+the rectangle, for area attacks, triggers or selecting what is on screen.
+
+## Edges
+Cells beyond a non-looping edge read as `Grid::out_of_bounds` (default `u32::MAX`, a wall to
+everything solid). Set it to your wall layers, or to 0 to let entities walk off the grid.
+
 ## Events
 - `GaitChanged`: speed crossed a named band (`None` is idle). Impulses do not count.
 - `FacingChanged`: direction crossed a 4, 8 or 16 way sector. Facing is kept when stopped.
@@ -28,6 +39,8 @@ All settings can be changed at runtime with `World::config_mut`.
 - `TileLeft` / `TileArrived` (`Grid` only): a step starts or finishes. Both carry the
   `from` and `to` tiles. Holding a direction repeats the pair for every step. Knockback
   steps count too. A step abandoned by `set_position` or a change of model never arrives.
+- `CellChanged`: the hitbox center crossed into another cell (all motion models and
+  knockback). `set_position` does not count.
 - `Bounced`
 - `ContactStarted` / `ContactStayed` / `ContactEnded`: overlaps with cells or entities in `contact_mask`.
 

@@ -19,6 +19,24 @@ pub enum Obstacle {
     Entity(EntityId),
 }
 
+/// An axis-aligned area in cell units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    /// The top left corner.
+    pub min: Vec2,
+    pub size: Vec2,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Rect { min: vec2(x, y), size: vec2(width, height) }
+    }
+
+    pub fn from_center(center: Vec2, size: Vec2) -> Self {
+        Rect { min: center - size * 0.5, size }
+    }
+}
+
 /// What happened during a [`World::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -35,6 +53,10 @@ pub enum Event {
     /// the tile it is now on. If something got in the way and sent it back,
     /// `from` and `to` are equal.
     TileArrived { id: EntityId, from: (i32, i32), to: (i32, i32) },
+    /// The center of the hitbox moved into another cell, by walking, knockback
+    /// or snapping onto a lane. A fast entity reports every cell it passes
+    /// through; crossing exactly at a corner gives one diagonal change.
+    CellChanged { id: EntityId, from: (i32, i32), to: (i32, i32) },
     /// A bouncing entity hit something.
     Bounced { id: EntityId, by: Obstacle },
     ContactStarted { id: EntityId, other: Obstacle },
@@ -75,6 +97,9 @@ pub struct Entity {
     pub(crate) turn_timer: f32,
     pub(crate) shove: Option<Shove>,
     touched: BTreeSet<Obstacle>,
+    /// The cell holding the center, and the changes not yet reported.
+    cell: (i32, i32),
+    crossed: Vec<((i32, i32), (i32, i32))>,
 }
 
 impl Entity {
@@ -116,6 +141,32 @@ impl Moved {
     }
 }
 
+/// How far a box must travel along `dir` to meet a box whose center is at `to`,
+/// where `reach` is the sum of their half sizes.
+fn sweep_distance(to: Vec2, reach: Vec2, dir: Vec2) -> Option<f32> {
+    let (mut enter, mut exit) = (f32::NEG_INFINITY, f32::INFINITY);
+    for axis in 0..2 {
+        if dir[axis].abs() < 1e-4 {
+            if to[axis].abs() >= reach[axis] {
+                return None;
+            }
+        } else {
+            let a = (to[axis] - reach[axis]) / dir[axis];
+            let b = (to[axis] + reach[axis]) / dir[axis];
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+    }
+    if enter > exit || exit < 0.0 {
+        None
+    } else if enter > 0.01 {
+        Some(enter)
+    } else {
+        // Touching or overlapping already: only counts if it is ahead.
+        (to.dot(dir) > EPS).then_some(0.0)
+    }
+}
+
 /// The grid and all entities in it.
 pub struct World {
     pub grid: Grid,
@@ -153,6 +204,8 @@ impl World {
             turn_timer: 0.0,
             shove: None,
             touched: BTreeSet::new(),
+            cell: self.center_cell(position),
+            crossed: Vec::new(),
         };
         self.entities.insert(id, entity);
         id
@@ -170,6 +223,84 @@ impl World {
         self.entities.iter().map(|(id, e)| (*id, e))
     }
 
+    /// The nearest entity directly in front of `id` whose layers overlap `mask`.
+    ///
+    /// "In front" means touched by `id`'s hitbox if it were swept up to
+    /// `max_distance` cells the way it is facing. The distance is the gap
+    /// between the two hitboxes, so 0 means only touching neighbors (and
+    /// overlapping entities whose center is ahead). Grid cells do not block
+    /// the view. On looping axes the search carries on across the edge.
+    pub fn entity_ahead(&self, id: EntityId, mask: u32, max_distance: f32) -> Option<EntityId> {
+        let e = self.entities.get(&id)?;
+        let dir = e.facing.vector();
+        let half = e.config.size * 0.5;
+        // How many laps of a looping axis the search could cover.
+        let laps = |looping: bool, length: i32| {
+            if looping {
+                ((max_distance / length as f32).ceil() as i32).clamp(0, 8) + 1
+            } else {
+                0
+            }
+        };
+        let laps_x = laps(self.grid.loop_x, self.grid.width());
+        let laps_y = laps(self.grid.loop_y, self.grid.height());
+
+        // (distance, sideways offset, entity): the more central one wins a tie.
+        let mut best: Option<(f32, f32, EntityId)> = None;
+        for (&other_id, other) in &self.entities {
+            if other_id == id || other.config.layers & mask == 0 {
+                continue;
+            }
+            let reach = half + other.config.size * 0.5 - Vec2::splat(EPS);
+            let nearest = self.offset(e.pos, other.pos);
+            for lap_y in -laps_y..=laps_y {
+                for lap_x in -laps_x..=laps_x {
+                    let lap = vec2(
+                        (lap_x * self.grid.width()) as f32,
+                        (lap_y * self.grid.height()) as f32,
+                    );
+                    let to = nearest + lap;
+                    let Some(distance) = sweep_distance(to, reach, dir) else { continue };
+                    let side = to.perp_dot(dir).abs();
+                    let better = best.map_or(true, |(d, s, _)| {
+                        distance < d - 1e-3 || (distance < d + 1e-3 && side < s)
+                    });
+                    if distance <= max_distance + 1e-3 && better {
+                        best = Some((distance, side, other_id));
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, other_id)| other_id)
+    }
+
+    /// Every entity whose layers overlap `mask` and whose hitbox overlaps
+    /// `rect`, in spawn order. Merely touching an edge does not count. On
+    /// looping axes the rect may extend across the edge.
+    pub fn entities_in_rect(&self, rect: Rect, mask: u32) -> Vec<EntityId> {
+        let half = rect.size * 0.5;
+        let center = rect.min + half;
+        // Whether two spans overlap, given the distance between their centers.
+        let hits = |mut gap: f32, reach: f32, looping: bool, length: i32| {
+            if looping {
+                gap = gap.rem_euclid(length as f32);
+                gap = gap.min(length as f32 - gap);
+            }
+            gap.abs() < reach
+        };
+        self.entities
+            .iter()
+            .filter(|(_, e)| {
+                let gap = e.pos - center;
+                let reach = half + e.config.size * 0.5 - Vec2::splat(EPS);
+                e.config.layers & mask != 0
+                    && hits(gap.x, reach.x, self.grid.loop_x, self.grid.width())
+                    && hits(gap.y, reach.y, self.grid.loop_y, self.grid.height())
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     /// Changes to the config take effect on the next step.
     pub fn config_mut(&mut self, id: EntityId) -> Option<&mut EntityConfig> {
         self.entities.get_mut(&id).map(|e| &mut e.config)
@@ -185,8 +316,11 @@ impl World {
     /// Teleports, cancelling any cell step or shove in progress.
     pub fn set_position(&mut self, id: EntityId, position: Vec2) {
         let position = self.wrap(position);
+        let cell = self.center_cell(position);
         if let Some(e) = self.entities.get_mut(&id) {
             e.pos = position;
+            // A teleport is not a crossing.
+            e.cell = cell;
             e.remaining = Vec2::ZERO;
             e.done = Vec2::ZERO;
             e.step_from = None;
@@ -300,6 +434,12 @@ impl World {
         if gait != e.gait {
             events.push(Event::GaitChanged { id, from: e.gait, to: gait });
             e.gait = gait;
+        }
+
+        // Catches position changes made without moving, such as lane snaps.
+        self.enter_cell(e, self.center_cell(e.pos));
+        for (from, to) in e.crossed.drain(..) {
+            events.push(Event::CellChanged { id, from, to });
         }
 
         for step in result.tiles {
@@ -482,6 +622,56 @@ impl World {
         })
     }
 
+    /// The cell holding the point `p`. The small bias keeps a center resting on
+    /// a boundary from flickering between cells.
+    fn center_cell(&self, p: Vec2) -> (i32, i32) {
+        let p = self.wrap(p) + Vec2::splat(1e-3);
+        let (mut x, mut y) = (p.x.floor() as i32, p.y.floor() as i32);
+        if self.grid.loop_x {
+            x = x.rem_euclid(self.grid.width());
+        }
+        if self.grid.loop_y {
+            y = y.rem_euclid(self.grid.height());
+        }
+        (x, y)
+    }
+
+    fn enter_cell(&self, e: &mut Entity, cell: (i32, i32)) {
+        if cell != e.cell {
+            e.crossed.push((e.cell, cell));
+            e.cell = cell;
+        }
+    }
+
+    /// Records every cell the center passes through from `start` along `delta`.
+    fn trace_cells(&self, e: &mut Entity, start: Vec2, delta: Vec2) {
+        let length = delta.length();
+        if length == 0.0 {
+            return;
+        }
+        // Fractions of the way along at which a boundary is crossed.
+        let mut cuts = vec![0.0, 1.0];
+        for axis in 0..2 {
+            if delta[axis] == 0.0 {
+                continue;
+            }
+            let a = start[axis] + 1e-3;
+            let b = a + delta[axis];
+            for line in (a.min(b).floor() as i32 + 1)..=(a.max(b).floor() as i32) {
+                cuts.push(((line as f32 - a) / delta[axis]).clamp(0.0, 1.0));
+            }
+        }
+        cuts.sort_by(f32::total_cmp);
+        for pair in cuts.windows(2) {
+            // Skip slivers, so that passing through a corner is one change.
+            if (pair[1] - pair[0]) * length > 2e-3 {
+                let middle = start + delta * ((pair[0] + pair[1]) * 0.5);
+                self.enter_cell(e, self.center_cell(middle));
+            }
+        }
+        self.enter_cell(e, self.center_cell(start + delta));
+    }
+
     /// Moves `e` along one axis (0 is x) until done or blocked.
     fn move_axis(&self, e: &mut Entity, axis: usize, amount: f32) -> (f32, Option<Obstacle>) {
         if amount == 0.0 {
@@ -520,8 +710,10 @@ impl World {
 
     /// Collision-checked movement. An axis that is blocked does not stop the other.
     pub(crate) fn move_by(&self, e: &mut Entity, delta: Vec2) -> Moved {
+        let start = e.pos;
         let (x, hit_x) = self.move_axis(e, 0, delta.x);
         let (y, hit_y) = self.move_axis(e, 1, delta.y);
+        self.trace_cells(e, start, vec2(x, y));
         Moved { delta: vec2(x, y), hit_x, hit_y }
     }
 }

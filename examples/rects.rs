@@ -166,6 +166,7 @@ async fn main() {
                 Event::GaitChanged { id, .. } | Event::FacingChanged { id, .. }
                 | Event::BlockedStarted { id, .. } | Event::BlockedEnded { id }
                 | Event::TileLeft { id, .. } | Event::TileArrived { id, .. }
+                | Event::CellChanged { id, .. }
                 | Event::Bounced { id, .. } | Event::ContactStarted { id, .. }
                 | Event::ContactStayed { id, .. } | Event::ContactEnded { id, .. } if id == player);
             if about_player {
