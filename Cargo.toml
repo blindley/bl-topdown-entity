@@ -3,6 +3,7 @@ name = "bl-topdown-entity"
 version = "0.1.0"
 edition = "2021"
 description = "Input-driven top-down entity movement and collision, independent of graphics"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 glam = "0.30"

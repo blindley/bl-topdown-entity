@@ -40,7 +40,7 @@ impl Rng {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
-    /// Only walls are solid. The library still scans past every other entity.
+    /// Only walls are solid: the cost without entity collision.
     WallsOnly,
     Direct,
     Grid,

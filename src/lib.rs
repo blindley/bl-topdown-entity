@@ -20,6 +20,9 @@
 mod config;
 mod grid;
 mod motion;
+mod spatial;
+#[cfg(test)]
+mod spatial_tests;
 mod world;
 
 pub use config::*;

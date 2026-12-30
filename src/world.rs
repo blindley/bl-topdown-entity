@@ -3,6 +3,7 @@
 use crate::config::*;
 use crate::grid::Grid;
 use crate::motion::TileStep;
+use crate::spatial::{Span, SpatialHash};
 use glam::{vec2, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,10 +100,19 @@ pub struct Entity {
     touched: BTreeSet<Obstacle>,
     /// The cell holding the center, and the changes not yet reported.
     cell: (i32, i32),
+    /// Where the spatial hash has this entity filed.
+    span: Span,
     crossed: Vec<((i32, i32), (i32, i32))>,
 }
 
 impl Entity {
+    /// The area others need to find this entity in: its hitbox, stretched over
+    /// whatever is left of a cell step.
+    fn area(&self) -> Span {
+        let center = self.pos + self.remaining * 0.5;
+        Span::new(center, (self.config.size + self.remaining.abs()) * 0.5)
+    }
+
     pub fn config(&self) -> &EntityConfig {
         &self.config
     }
@@ -172,12 +182,25 @@ pub struct World {
     pub grid: Grid,
     pub(crate) entities: BTreeMap<EntityId, Entity>,
     contacts: BTreeSet<(EntityId, Obstacle)>,
+    spatial: SpatialHash,
+    /// Lets the tests compare the spatial hash against checking everything.
+    #[cfg(test)]
+    pub(crate) brute_force: bool,
     next_id: u64,
 }
 
 impl World {
     pub fn new(grid: Grid) -> Self {
-        World { grid, entities: BTreeMap::new(), contacts: BTreeSet::new(), next_id: 0 }
+        let spatial = SpatialHash::new(&grid);
+        World {
+            grid,
+            entities: BTreeMap::new(),
+            contacts: BTreeSet::new(),
+            spatial,
+            #[cfg(test)]
+            brute_force: false,
+            next_id: 0,
+        }
     }
 
     /// Adds an entity facing south. It is placed even if `position` is obstructed.
@@ -185,7 +208,8 @@ impl World {
         self.next_id += 1;
         let id = EntityId(self.next_id);
         let count = config.facings.count();
-        let entity = Entity {
+        self.sync_layout();
+        let mut entity = Entity {
             facing: Direction { sector: count / 4, count },
             heading: std::f32::consts::FRAC_PI_2,
             pos: self.wrap(position),
@@ -205,14 +229,20 @@ impl World {
             shove: None,
             touched: BTreeSet::new(),
             cell: self.center_cell(position),
+            span: Span::default(),
             crossed: Vec::new(),
         };
+        entity.span = entity.area();
+        self.spatial.insert(&self.grid, id, entity.span);
         self.entities.insert(id, entity);
         id
     }
 
     pub fn despawn(&mut self, id: EntityId) -> bool {
-        self.entities.remove(&id).is_some()
+        self.sync_layout();
+        let Some(e) = self.entities.remove(&id) else { return false };
+        self.spatial.remove(&self.grid, id, e.span);
+        true
     }
 
     pub fn get(&self, id: EntityId) -> Option<&Entity> {
@@ -234,6 +264,8 @@ impl World {
         let e = self.entities.get(&id)?;
         let dir = e.facing.vector();
         let half = e.config.size * 0.5;
+        // Everything the sweep could touch.
+        let sweep = dir * max_distance.clamp(0.0, 1.0e6);
         // How many laps of a looping axis the search could cover.
         let laps = |looping: bool, length: i32| {
             if looping {
@@ -247,7 +279,7 @@ impl World {
 
         // (distance, sideways offset, entity): the more central one wins a tie.
         let mut best: Option<(f32, f32, EntityId)> = None;
-        for (&other_id, other) in &self.entities {
+        for (other_id, other) in self.near(e.pos + sweep * 0.5, half + sweep.abs() * 0.5) {
             if other_id == id || other.config.layers & mask == 0 {
                 continue;
             }
@@ -288,8 +320,7 @@ impl World {
             }
             gap.abs() < reach
         };
-        self.entities
-            .iter()
+        self.near(center, half)
             .filter(|(_, e)| {
                 let gap = e.pos - center;
                 let reach = half + e.config.size * 0.5 - Vec2::splat(EPS);
@@ -297,7 +328,7 @@ impl World {
                     && hits(gap.x, reach.x, self.grid.loop_x, self.grid.width())
                     && hits(gap.y, reach.y, self.grid.loop_y, self.grid.height())
             })
-            .map(|(&id, _)| id)
+            .map(|(id, _)| id)
             .collect()
     }
 
@@ -342,6 +373,7 @@ impl World {
             }
         }
         e.config = config;
+        self.refile(id);
         true
     }
 
@@ -365,6 +397,7 @@ impl World {
             e.step_from = None;
             e.shove = None;
         }
+        self.refile(id);
     }
 
     /// Sets momentum, for example to launch something with `Inertial` motion.
@@ -406,15 +439,60 @@ impl World {
         if !(dt > 0.0 && dt.is_finite()) {
             return events;
         }
+        self.sync_layout();
         let ids: Vec<EntityId> = self.entities.keys().copied().collect();
         for id in ids {
             // Taken out so it can be changed while the others are read.
             let Some(mut e) = self.entities.remove(&id) else { continue };
             self.step_entity(id, &mut e, dt, &mut events);
             self.entities.insert(id, e);
+            // Nothing looks for an entity while it is taken out, so filing it
+            // once it is back is enough.
+            self.refile(id);
         }
         self.update_contacts(&mut events);
         events
+    }
+
+    /// Files `id` again if its area has changed.
+    fn refile(&mut self, id: EntityId) {
+        self.sync_layout();
+        let Some(e) = self.entities.get_mut(&id) else { return };
+        let span = e.area();
+        if span != e.span {
+            self.spatial.remove(&self.grid, id, e.span);
+            self.spatial.insert(&self.grid, id, span);
+            e.span = span;
+        }
+    }
+
+    /// Rebuilds the spatial hash if the host has changed the grid's shape.
+    fn sync_layout(&mut self) {
+        if !self.spatial.matches(&self.grid) {
+            self.spatial = SpatialHash::new(&self.grid);
+            for (&id, e) in &mut self.entities {
+                e.span = e.area();
+                self.spatial.insert(&self.grid, id, e.span);
+            }
+        }
+    }
+
+    /// Entities that might be in the box, in spawn order. Includes every one
+    /// that is, but callers still have to test each.
+    fn near(&self, center: Vec2, half: Vec2) -> impl Iterator<Item = (EntityId, &Entity)> {
+        #[cfg(test)]
+        let usable = !self.brute_force;
+        #[cfg(not(test))]
+        let usable = true;
+        let found = if usable && self.spatial.matches(&self.grid) {
+            let most = self.entities.len() + 16;
+            self.spatial.query(&self.grid, Span::new(center, half), most)
+        } else {
+            None
+        };
+        let ids = found.unwrap_or_else(|| self.entities.keys().copied().collect());
+        ids.into_iter()
+            .filter_map(|id| self.entities.get(&id).map(|e| (id, e)))
     }
 
     fn step_entity(&self, id: EntityId, e: &mut Entity, dt: f32, events: &mut Vec<Event>) {
@@ -502,7 +580,7 @@ impl World {
                     now.insert((id, self.cell(x, y)));
                 }
             });
-            for (&other_id, other) in &self.entities {
+            for (other_id, other) in self.near(e.pos, half) {
                 if other_id != id
                     && other.config.layers & mask != 0
                     && self.overlaps(e.pos, half, other.pos, other.config.size * 0.5)
@@ -611,7 +689,7 @@ impl World {
                 found.push((self.cell(x, y), center, Vec2::splat(0.5)));
             }
         });
-        for (&id, other) in &self.entities {
+        for (id, other) in self.near(pos, half) {
             let other_half = other.config.size * 0.5;
             if other.config.layers & mask != 0
                 && self.overlaps(pos, half, other.pos, other_half)
@@ -643,7 +721,7 @@ impl World {
     pub(crate) fn claimant(&self, e: &Entity, step: Vec2) -> Option<EntityId> {
         let half = e.config.size * 0.5;
         let (center, reach) = (e.pos + step * 0.5, half + step.abs() * 0.5);
-        self.entities.iter().find_map(|(&id, o)| {
+        self.near(center, reach).find_map(|(id, o)| {
             let other_half = o.config.size * 0.5;
             // Either one finding the other solid is enough to interrupt a step.
             let solid = o.config.layers & e.config.solid_mask != 0
